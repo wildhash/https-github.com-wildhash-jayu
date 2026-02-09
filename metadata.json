@@ -1,0 +1,7 @@
+{
+  "name": "Jayu v2 Mission Control",
+  "description": "A high-fidelity telemetry dashboard for the Jayu v2 OS Agent. Visualizes the Deterministic Cognitive State Machine, Vision Fusion (SoM), and Verify-Act-Verify loops in real-time.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}
