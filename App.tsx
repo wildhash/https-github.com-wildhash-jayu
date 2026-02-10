@@ -40,14 +40,18 @@ export default function App() {
   const getAgentUpdate = async (command: string, base64Frame: string, isVerification = false): Promise<AgentUpdate> => {
     const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
     
+    const verificationContext = nextAction 
+      ? `The agent previously attempted to "${nextAction.rationale}" on target ${nextAction.targetId || 'N/A'}. Expected outcome: "${nextAction.expectedOutcome}".`
+      : "No previous action context available.";
+
     const prompt = isVerification 
-      ? `VERIFICATION STEP: The agent previously attempted to ${nextAction?.rationale}. Expected result: ${nextAction?.expectedOutcome}. Analyze this updated screenshot and confirm if the state matches the expected outcome. Return strict JSON.`
-      : `TASK: ${command}. 
-        1. Identify key interactable UI nodes (id, label, x, y, w, h where x,y,w,h are normalized 0-1000 relative to screen).
-        2. Propose a plan.
+      ? `VERIFICATION PHASE: ${verificationContext} Analyze the current screen state. Has the goal been achieved? If not, what is the next corrective action? Return strict JSON.`
+      : `TASK: "${command}". 
+        1. Parse the screenshot and identify interactable UI nodes (id, label, x, y, w, h). Coordinates must be normalized 0-1000.
+        2. Plan the steps to fulfill the user request.
         3. Define the immediate nextAction.
-        4. Assess riskLevel (L1, L2, or L3 for dangerous/irreversible actions).
-        Return result as JSON matching the AgentUpdate schema.`;
+        4. Assess riskLevel: L1 (Low), L2 (Medium), L3 (High/Danger).
+        Output ONLY valid JSON following the AgentUpdate schema.`;
 
     const response = await ai.models.generateContent({
       model: 'gemini-3-flash-preview',
@@ -81,7 +85,8 @@ export default function App() {
                       w: { type: Type.NUMBER },
                       h: { type: Type.NUMBER },
                       type: { type: Type.STRING }
-                    }
+                    },
+                    required: ["id", "label", "x", "y", "w", "h", "type"]
                   }
                 }
               }
@@ -95,7 +100,8 @@ export default function App() {
                 text: { type: Type.STRING },
                 rationale: { type: Type.STRING },
                 expectedOutcome: { type: Type.STRING }
-              }
+              },
+              required: ["kind", "rationale", "expectedOutcome"]
             },
             logs: {
               type: Type.ARRAY,
@@ -107,18 +113,27 @@ export default function App() {
                 }
               }
             }
-          }
+          },
+          required: ["state", "riskLevel", "som", "plan", "nextAction", "logs"]
         }
       }
     });
 
-    return JSON.parse(response.text) as AgentUpdate;
+    const text = response.text;
+    if (!text) throw new Error("Agent response stream empty.");
+    return JSON.parse(text) as AgentUpdate;
   };
 
   const captureFrame = (): string => {
     if (!videoRef.current || !canvasRef.current) return "";
     const video = videoRef.current;
     const canvas = canvasRef.current;
+    
+    if (video.readyState < 2) {
+      console.warn("Video stream not ready for frame capture.");
+      return "";
+    }
+    
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
     const ctx = canvas.getContext('2d');
@@ -138,7 +153,7 @@ export default function App() {
         addLog('SUCCESS', 'Display Media Stream authorized. Vision Fusion active.');
       }
     } catch (err) {
-      addLog('ERROR', 'Screen capture failed: ' + err);
+      addLog('ERROR', 'Screen capture failed: ' + (err as Error).message);
     }
   };
 
@@ -154,7 +169,11 @@ export default function App() {
     
     try {
       const frame = captureFrame();
-      if (!frame) throw new Error("Frame buffer empty");
+      if (!frame) {
+        addLog('ERROR', 'Frame capture failed. Check screen capture stream.');
+        setCurrentState(AgentState.IDLE);
+        return;
+      }
 
       setCurrentState(AgentState.THINKING);
       const update = await getAgentUpdate(command, frame, isVerification);
@@ -168,7 +187,9 @@ export default function App() {
       setSomNodes(update.som?.nodes || []);
       setNextAction(update.nextAction);
 
-      update.logs?.forEach(l => addLog(l.type, l.content, true));
+      if (update.logs) {
+        update.logs.forEach(l => addLog(l.type as ThoughtStep['type'], l.content, true));
+      }
 
       if (update.riskLevel === RiskLevel.HIGH && !isVerification) {
         setCurrentState(AgentState.AWAITING_CONFIRMATION);
@@ -182,7 +203,7 @@ export default function App() {
         }
       }
     } catch (err) {
-      addLog('ERROR', 'Loop exception: ' + err);
+      addLog('ERROR', 'Loop exception: ' + (err as Error).message);
       setCurrentState(AgentState.IDLE);
     }
   };
@@ -194,10 +215,10 @@ export default function App() {
   const handleSafetyResponse = (approved: boolean) => {
     setSafetyModalOpen(false);
     if (approved) {
-      addLog('SUCCESS', 'Override authorized. Executing high-risk payload.');
+      addLog('SUCCESS', 'Override authorized. Executing payload.');
       setCurrentState(AgentState.ACTING);
     } else {
-      addLog('ERROR', 'Action vetoed by human controller. Resetting state.');
+      addLog('ERROR', 'Action vetoed by human controller. Resetting.');
       setCurrentState(AgentState.IDLE);
       setNextAction(null);
     }
@@ -217,13 +238,13 @@ export default function App() {
         </div>
         
         <div className="space-y-6">
-            <button onClick={startScreenCapture} className={`p-2 rounded-md transition-all ${videoRef.current?.srcObject ? 'text-jayu-accent bg-jayu-accent/10' : 'text-gray-500 hover:text-white hover:bg-white/5'}`}>
+            <button onClick={startScreenCapture} title="Start Screen Capture" className={`p-2 rounded-md transition-all ${videoRef.current?.srcObject ? 'text-jayu-accent bg-jayu-accent/10' : 'text-gray-500 hover:text-white hover:bg-white/5'}`}>
                 <Monitor size={20} />
             </button>
-            <button onClick={() => setShowSoM(!showSoM)} className={`p-2 rounded-md transition-all ${showSoM ? 'text-blue-400 bg-blue-400/10' : 'text-gray-500 hover:text-gray-300'}`}>
+            <button onClick={() => setShowSoM(!showSoM)} title="Toggle Marks Overlay" className={`p-2 rounded-md transition-all ${showSoM ? 'text-blue-400 bg-blue-400/10' : 'text-gray-500 hover:text-gray-300'}`}>
                 <Layers size={20} />
             </button>
-            <button onClick={() => { setLogs(INITIAL_LOGS); setSomNodes([]); setCurrentState(AgentState.IDLE); }} className="p-2 text-gray-500 hover:text-red-400">
+            <button onClick={() => { setLogs(INITIAL_LOGS); setSomNodes([]); setCurrentState(AgentState.IDLE); setNextAction(null); }} title="Reset" className="p-2 text-gray-500 hover:text-red-400">
                 <RotateCcw size={20} />
             </button>
         </div>
@@ -231,11 +252,11 @@ export default function App() {
 
       <main className="flex-1 flex flex-col min-w-0">
         <header className="h-14 border-b border-jayu-border flex items-center justify-between px-6 bg-jayu-bg/50 backdrop-blur">
-            <h1 className="font-mono font-bold text-lg tracking-tight">JAYU v2 <span className="text-gray-500 text-xs font-normal ml-2">MISSION CONTROL // DETERMINISTIC COGNITION</span></h1>
+            <h1 className="font-mono font-bold text-lg tracking-tight">JAYU v2 <span className="text-gray-500 text-xs font-normal ml-2">MISSION CONTROL</span></h1>
             <div className="flex items-center space-x-4">
                 <span className="flex items-center text-xs font-mono text-gray-400">
-                    <span className="w-2 h-2 rounded-full bg-green-500 mr-2 animate-pulse"></span>
-                    Gemini 3 Connected
+                    <span className={`w-2 h-2 rounded-full mr-2 ${currentState === AgentState.IDLE ? 'bg-gray-500' : 'bg-green-500 animate-pulse'}`}></span>
+                    {currentState}
                 </span>
             </div>
         </header>
@@ -249,7 +270,7 @@ export default function App() {
                       showSoM={showSoM} 
                       videoRef={videoRef} 
                       somNodes={somNodes}
-                      onNodeClick={(node) => addLog('REASONING', `Manual node focus: ${node.label} (ID: ${node.id})`)}
+                      onNodeClick={(node) => addLog('REASONING', `Manual focus: ${node.label}`)}
                     />
                     
                     {currentState === AgentState.ACTING && nextAction && (
@@ -291,20 +312,20 @@ export default function App() {
                             value={inputValue}
                             onChange={(e) => setInputValue(e.target.value)}
                             disabled={currentState !== AgentState.IDLE}
-                            placeholder={currentState === AgentState.IDLE ? "Command agent..." : "Agent busy..."}
-                            className="w-full bg-black border border-jayu-border rounded-xl pl-4 pr-12 py-4 text-sm font-mono text-gray-100 focus:outline-none focus:border-jayu-accent focus:ring-1 focus:ring-jayu-accent transition-all disabled:opacity-50"
+                            placeholder={currentState === AgentState.IDLE ? "Enter mission command..." : "Processing loop..."}
+                            className="w-full bg-black border border-jayu-border rounded-xl pl-4 pr-12 py-4 text-sm font-mono text-gray-100 focus:outline-none focus:border-jayu-accent transition-all disabled:opacity-50"
                         />
                         <button 
                           type="submit" 
                           disabled={currentState !== AgentState.IDLE || !inputValue} 
-                          className="absolute right-3 top-3 p-2 bg-jayu-accent text-black rounded-lg hover:bg-emerald-400 disabled:opacity-30 disabled:hover:bg-jayu-accent transition-all"
+                          className="absolute right-3 top-3 p-2 bg-jayu-accent text-black rounded-lg hover:bg-emerald-400 disabled:opacity-30 transition-all"
                         >
                             <Send size={18} />
                         </button>
                     </form>
-                    <div className="flex justify-between items-center mt-3 text-[10px] text-gray-500 font-mono tracking-widest">
-                        <span className="flex items-center opacity-60"><Mic size={12} className="mr-1"/> LTM READY</span>
-                        <span className="opacity-60">ID: {Math.random().toString(16).substr(2, 6).toUpperCase()}</span>
+                    <div className="flex justify-between items-center mt-3 text-[10px] text-gray-500 font-mono tracking-widest uppercase opacity-60">
+                        <span className="flex items-center"><Mic size={12} className="mr-1"/> Audio Ready</span>
+                        <span>SESSION: {Math.random().toString(16).substr(2, 6).toUpperCase()}</span>
                     </div>
                 </div>
             </aside>
@@ -316,15 +337,13 @@ export default function App() {
             <div className="bg-jayu-panel border border-red-500/50 rounded-2xl p-8 max-w-lg w-full shadow-[0_0_150px_rgba(239,68,68,0.2)] animate-in zoom-in duration-300">
                 <div className="flex items-center text-red-500 mb-6">
                     <ShieldAlert size={40} className="mr-4" />
-                    <h2 className="text-2xl font-bold font-mono tracking-tighter">SAFETY BREACH WARNING</h2>
+                    <h2 className="text-2xl font-bold font-mono tracking-tighter">SAFETY HALT (L3)</h2>
                 </div>
                 <p className="text-gray-300 text-sm mb-6 leading-relaxed">
-                    The agent has proposed a <strong className="text-red-400">HIGH RISK (L3)</strong> action with potentially irreversible side effects. Deterministic logic is suspended.
+                    The agent has proposed a high-risk action. Deterministic safety policies require human authorization to proceed.
                 </p>
-                <div className="bg-black/50 border border-jayu-border p-4 rounded-xl mb-8 font-mono text-sm text-yellow-400 leading-relaxed italic">
-                    &gt; ACTION: {nextAction?.kind} 
-                    <br/>
-                    &gt; CONTEXT: {nextAction?.rationale}
+                <div className="bg-black/50 border border-jayu-border p-4 rounded-xl mb-8 font-mono text-sm text-yellow-400">
+                    &gt; {nextAction?.kind}: {nextAction?.rationale}
                 </div>
                 
                 <div className="flex gap-4">
@@ -332,11 +351,11 @@ export default function App() {
                       onClick={() => handleSafetyResponse(false)} 
                       className="flex-1 py-3 rounded-xl border border-gray-700 hover:bg-gray-800 text-gray-400 font-mono text-sm transition-all"
                     >
-                        ABORT TASK
+                        ABORT
                     </button>
                     <button 
                       onClick={() => handleSafetyResponse(true)} 
-                      className="flex-1 py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold font-mono text-sm transition-all shadow-lg"
+                      className="flex-1 py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold font-mono text-sm transition-all"
                     >
                         AUTHORIZE
                     </button>
